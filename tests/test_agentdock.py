@@ -110,6 +110,14 @@ def main():
             payload = json.dumps({"type": "agent-turn-complete", "thread-id": thread})
             run("python3", str(AGENT), "notify-codex", payload, env=notify_env)
             assert module.TM.option("p", codex_pane, "@agentdock_ref") == thread
+            codex_child = module.fork("right", codex_pane)
+            assert codex_child.startswith("%")
+            for _ in range(100):
+                if "|fork " + thread in log.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.03)
+            assert "|fork " + thread in log.read_text(encoding="utf-8")
+            run("tmux", "-S", str(socket), "kill-pane", "-t", codex_child, env=env)
             run("tmux", "-S", str(socket), "kill-pane", "-t", codex_pane, env=env)
 
             module.TM.set_option("g", "", "@agentdock_menu_key", "M")
