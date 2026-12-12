@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""tmux-agentdock core dispatcher for Codex and Pi."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+PANE_RE = re.compile(r"^%[0-9]+$")
+THREAD_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+PROVIDERS = {"codex", "pi"}
+SCRIPT = Path(__file__).resolve()
+
+
+class AgentDockError(Exception):
+    """Expected refusal at an AgentDock boundary."""
+
+
+class Tmux:
+    def __init__(self) -> None:
+        raw = os.environ.get("TMUX", "")
+        self.socket = raw.split(",", 1)[0] if raw.startswith("/") else ""
+
+    def command(self, *args: str) -> list[str]:
+        command = ["tmux"]
+        if self.socket:
+            command.extend(["-S", self.socket])
+        command.extend(args)
+        return command
+
+    def run(self, *args: str, check: bool = True) -> str:
+        result = subprocess.run(
+            self.command(*args),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=5,
+        )
+        if check and result.returncode:
+            detail = result.stderr.strip() or f"tmux exited with {result.returncode}"
+            raise AgentDockError(detail)
+        return result.stdout.rstrip("\n")
+
+    def option(self, scope: str, target: str, name: str) -> str:
+        args = ["show-options", f"-{scope}", "-qv"]
+        if scope == "p":
+            args.extend(["-t", target])
+        args.append(name)
+        return self.run(*args, check=False)
+
+    def set_option(self, scope: str, target: str, name: str, value: str) -> None:
+        args = ["set-option", f"-{scope}"]
+        if scope == "p":
+            args.extend(["-t", target])
+        args.extend([name, value])
+        self.run(*args)
+
+    def unset_option(self, scope: str, target: str, name: str) -> None:
+        args = ["set-option", f"-{scope}"]
+        if scope == "p":
+            args.extend(["-t", target])
+        args.extend(["-u", name])
+        self.run(*args, check=False)
+
+
+TM = Tmux()
+
+
+def pane_id(value: str) -> str:
+    if not PANE_RE.fullmatch(value):
+        raise AgentDockError("invalid pane id")
+    return value
+
+
+def pane_field(pane: str, field: str) -> str:
+    pane_id(pane)
+    return TM.run("display-message", "-p", "-t", pane, "#{" + field + "}")
+
+
+def current_path(pane: str) -> str:
+    value = pane_field(pane, "pane_current_path")
+    if not value:
+        raise AgentDockError("pane has no working directory")
+    return value
+
+
+def proc_start(pid: int) -> str:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        return f"{pid}:{fields[19]}"
+    except (FileNotFoundError, PermissionError, IndexError):
+        raise AgentDockError("process is unavailable") from None
+
+
+def process_environment(pid: int) -> dict[str, str]:
+    try:
+        values = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except (FileNotFoundError, PermissionError):
+        return {}
+    result: dict[str, str] = {}
+    for value in values:
+        if b"=" in value:
+            key, raw = value.split(b"=", 1)
+            result[os.fsdecode(key)] = os.fsdecode(raw)
+    return result
+
+
+def foreground_pid(pane: str) -> int | None:
+    tty = pane_field(pane, "pane_tty").removeprefix("/dev/")
+    if not tty:
+        return None
+    result = subprocess.run(
+        ["ps", "-o", "tpgid=", "-t", tty],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=3,
+    )
+    values = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    if len(values) != 1:
+        return None
+    try:
+        pid = int(values.pop())
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def pane_job(pane: str) -> tuple[int, str]:
+    pid = foreground_pid(pane) or int(pane_field(pane, "pane_pid"))
+    return pid, proc_start(pid)
+
+
+def option_row(pane: str) -> dict[str, Any] | None:
+    raw = TM.option("p", pane, "@agentdock_state")
+    if not raw:
+        return None
+    try:
+        row = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def set_row(pane: str, row: dict[str, Any]) -> None:
+    TM.set_option("p", pane, "@agentdock_state", json.dumps(row, separators=(",", ":")))
+    TM.set_option("p", pane, "@agentdock_provider", str(row["agent"]))
+    TM.set_option("p", pane, "@agentdock_ref", str(row["ref"]))
+    TM.set_option("p", pane, "@agentdock_job", str(row.get("job", "")))
+
+
+def clear_row(pane: str) -> None:
+    for name in ("@agentdock_state", "@agentdock_provider", "@agentdock_ref", "@agentdock_job", "@agentdock_activity"):
+        TM.unset_option("p", pane, name)
+
+
+def session_header(path: str) -> dict[str, Any]:
+    file = Path(path).expanduser()
+    if not file.is_absolute() or not file.is_file():
+        raise AgentDockError("Pi session file is unavailable")
+    try:
+        first = json.loads(file.open(encoding="utf-8").readline())
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise AgentDockError("Pi session file is invalid") from None
+    if not isinstance(first, dict) or first.get("type") != "session" or not first.get("id"):
+        raise AgentDockError("Pi session header is invalid")
+    return first
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_SQLITE_HOME") or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def codex_details(ref: str) -> tuple[str, str | None]:
+    if not THREAD_RE.fullmatch(ref):
+        raise AgentDockError("Codex thread id is invalid")
+    db_path = (codex_home() / "state_5.sqlite").resolve()
+    try:
+        with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.2) as db:
+            row = db.execute("SELECT source, rollout_path, cwd FROM threads WHERE id = ?", (ref,)).fetchone()
+    except sqlite3.Error:
+        raise AgentDockError("Codex state database is unavailable") from None
+    if not row or not row[1] or not Path(row[1]).is_file():
+        raise AgentDockError("Codex rollout is unavailable")
+    try:
+        source = json.loads(row[0]) if isinstance(row[0], str) and row[0].startswith("{") else row[0]
+    except json.JSONDecodeError:
+        source = row[0]
+    if source == "subagent" or isinstance(source, dict) and "subagent" in source:
+        raise AgentDockError("internal Codex agents are not user sessions")
+    parent: str | None = None
+    try:
+        first = json.loads(Path(row[1]).read_text(encoding="utf-8").splitlines()[0])
+        payload = first.get("payload") or {}
+        parent = payload.get("forked_from_id") or None
+    except (OSError, IndexError, json.JSONDecodeError):
+        pass
+    return str(row[2] or ""), parent
+
+
+def valid_reference(agent: str, ref: str) -> None:
+    if agent == "codex":
+        codex_details(ref)
+    elif agent == "pi":
+        session_header(ref)
+    else:
+        raise AgentDockError("unsupported agent")
+
+
+def row_is_live(pane: str, row: dict[str, Any]) -> bool:
+    if row.get("agent") not in PROVIDERS or not row.get("ref"):
+        return False
+    try:
+        valid_reference(str(row["agent"]), str(row["ref"]))
+        saved_job = str(row.get("job", ""))
+        if saved_job:
+            _, current = pane_job(pane)
+            return current == saved_job
+        return True
+    except (AgentDockError, ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_pane(pane: str) -> dict[str, Any]:
+    pane_id(pane)
+    row = option_row(pane)
+    if row and row_is_live(pane, row):
+        return row
+
+    pid = foreground_pid(pane)
+    if not pid:
+        raise AgentDockError("no foreground agent")
+    env = process_environment(pid)
+    command = subprocess.run(
+        ["ps", "-o", "args=", "-p", str(pid)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=3,
+    ).stdout.strip()
+    tokens = command.split()
+    if tokens and Path(tokens[0]).name in {"codex", "codex.exe"}:
+        ref = env.get("CODEX_THREAD_ID", "")
+        if len(tokens) > 2 and tokens[1] == "resume":
+            ref = tokens[2]
+        if ref:
+            codex_details(ref)
+            _, job = pane_job(pane)
+            return {"agent": "codex", "ref": ref, "job": job, "pid": pid}
+    raise AgentDockError("no supported AgentDock session in pane")
+
+
+@contextmanager
+def history_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def history_path() -> Path:
+    configured = TM.option("g", "", "@agentdock_history_file")
+    return Path(configured or (Path.home() / ".tmux-agentdock-history.json")).expanduser()
+
+
+def load_history(path: Path) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def identity(row: dict[str, Any]) -> str:
+    source = [row.get("agent"), row.get("ref"), row.get("session_id", "")]
+    return hashlib.sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
+
+
+def record_activity(pane: str, row: dict[str, Any]) -> None:
+    path = history_path()
+    item = {
+        "key": identity(row),
+        "token": uuid.uuid4().hex[:24],
+        "agent": row["agent"],
+        "ref": row["ref"],
+        "pane": pane,
+        "job": row.get("job", ""),
+        "session_id": row.get("session_id", ""),
+        "timestamp": int(time.time()),
+    }
+    with history_lock(path):
+        entries = [old for old in load_history(path) if old.get("key") != item["key"]]
+        entries.insert(0, item)
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                json.dump(entries[:12], handle, separators=(",", ":"))
+                handle.write("\n")
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+    TM.set_option("g", "", "@agentdock_last_pane", pane)
+    TM.set_option("g", "", "@agentdock_last_agent", str(row["agent"]))
+    TM.set_option("g", "", "@agentdock_last_ref", str(row["ref"]))
+    mode = TM.option("g", "", "@agentdock_notify_mode") or "message"
+    if mode != "off":
+        message = f"AgentDock: {row['agent']} settled in {pane}"
+        TM.set_option("g", "", "@shared_status_msg", message)
+        if mode == "message":
+            TM.run("display-message", "-d", "5000", message, check=False)
+    TM.set_option("p", pane, "@agentdock_activity", "ready")
+
+
+def notify_pi(pane: str, ref: str, session_id: str, generation: str, pid: str, settled: bool) -> bool:
+    pane_id(pane)
+    header = session_header(ref)
+    if session_id and header.get("id") != session_id:
+        raise AgentDockError("Pi session id does not match its file")
+    process = int(pid)
+    process_job = proc_start(process)
+    row = {
+        "agent": "pi",
+        "ref": str(Path(ref).expanduser()),
+        "session_id": str(header["id"]),
+        "generation": generation,
+        "job": process_job,
+        "pid": process,
+    }
+    current = option_row(pane)
+    if settled:
+        if current and current.get("generation") != generation:
+            return False
+        set_row(pane, row)
+        record_activity(pane, row)
+    else:
+        set_row(pane, row)
+    return True
+
+
+def stop_pi(pane: str, session_id: str, generation: str) -> bool:
+    current = option_row(pane)
+    if not current or current.get("agent") != "pi":
+        return False
+    if session_id and current.get("session_id") != session_id:
+        return False
+    if generation and current.get("generation") != generation:
+        return False
+    clear_row(pane)
+    return True
+
+
+def codex_target(ref: str, parent: str | None, cwd: str) -> str | None:
+    exact: list[str] = []
+    parents: list[str] = []
+    panes = TM.run("list-panes", "-a", "-F", "#{pane_id}", check=False).splitlines()
+    for pane in panes:
+        if not PANE_RE.fullmatch(pane):
+            continue
+        cached = TM.option("p", pane, "@agentdock_ref")
+        if cached == ref:
+            exact.append(pane)
+            continue
+        if not parent or cached or current_path(pane) != cwd:
+            continue
+        tty = pane_field(pane, "pane_tty").removeprefix("/dev/")
+        command = subprocess.run(["ps", "-t", tty, "-o", "args="], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
+        if re.search(rf"(?:^|/)codex(?:\.exe)?\s+fork\s+{re.escape(parent)}(?:\s|$)", command):
+            parents.append(pane)
+    choices = exact or parents
+    return choices[0] if len(choices) == 1 else None
+
+
+def notify_codex(payload: str) -> bool:
+    try:
+        event = json.loads(payload)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(event, dict) or event.get("type") != "agent-turn-complete":
+        return False
+    ref = event.get("thread-id")
+    if not isinstance(ref, str):
+        return False
+    try:
+        cwd, parent = codex_details(ref)
+    except AgentDockError:
+        return False
+    pane = os.environ.get("TMUX_PANE", "")
+    if PANE_RE.fullmatch(pane):
+        cached_ref = TM.option("p", pane, "@agentdock_ref")
+        cached_agent = TM.option("p", pane, "@agentdock_provider")
+        if cached_agent not in ("", "codex") or cached_ref not in ("", ref):
+            pane = ""
+    else:
+        pane = ""
+    if not pane:
+        try:
+            pane = codex_target(ref, parent, cwd) or ""
+        except (AgentDockError, ValueError, OSError, subprocess.SubprocessError):
+            pane = ""
+    if not pane:
+        return False
+    try:
+        pid, job = pane_job(pane)
+        row = {"agent": "codex", "ref": ref, "job": job, "pid": pid}
+        set_row(pane, row)
+        record_activity(pane, row)
+        return True
+    except (AgentDockError, ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def fork(action: str, pane: str) -> str:
+    if action not in {"right", "down"}:
+        raise AgentDockError("fork direction must be right or down")
+    row = resolve_pane(pane)
+    valid_reference(str(row["agent"]), str(row["ref"]))
+    executable = shutil.which(str(row["agent"]))
+    if not executable:
+        raise AgentDockError(f"{row['agent']} is not on the tmux server PATH")
+    verb = "fork" if row["agent"] == "codex" else "--fork"
+    command = shlex.join([executable, verb, str(row["ref"])])
+    target_job = row.get("job")
+    if target_job and pane_job(pane)[1] != target_job:
+        raise AgentDockError("source pane changed before split")
+    child = TM.run("split-window", "-h" if action == "right" else "-v", "-P", "-F", "#{pane_id}", "-t", pane, "-c", current_path(pane).replace("#", "##"), command)
+    if not PANE_RE.fullmatch(child):
+        raise AgentDockError("tmux did not return a child pane")
+    TM.set_option("g", "", "@agentdock_last_fork_pane", child)
+    return child
+
+
+def live_entries() -> list[dict[str, Any]]:
+    result = []
+    path = history_path()
+    for item in load_history(path):
+        pane = str(item.get("pane", ""))
+        if not PANE_RE.fullmatch(pane):
+            continue
+        row = option_row(pane)
+        if not row or identity(row) != item.get("key"):
+            continue
+        if row.get("job") != item.get("job") or not row_is_live(pane, row):
+            continue
+        result.append(item)
+    return result
+
+
+def client_name(pid: str) -> str:
+    if not re.fullmatch(r"[1-9][0-9]*", pid):
+        raise AgentDockError("requesting client is unavailable")
+    for line in TM.run("list-clients", "-F", "#{client_pid}\t#{client_name}", check=False).splitlines():
+        number, _, name = line.partition("\t")
+        if number == pid and name:
+            return name
+    raise AgentDockError("requesting client is unavailable")
+
+
+def navigate(action: str, pane: str, client: str, token: str = "") -> None:
+    target_client = client_name(client)
+    entries = live_entries()
+    if action == "jump":
+        target = entries[0] if entries else None
+    elif action == "pick":
+        target = next((item for item in entries if item.get("token") == token), None)
+    else:
+        if not entries:
+            raise AgentDockError("no live AgentDock conversations")
+        menu = ["display-menu", "-c", target_client, "-t", pane, "-T", "AgentDock"]
+        script = str(SCRIPT)
+        for key, item in zip("123456789abc", entries):
+            label = f"{item['agent']} {item['pane']}"
+            command = shlex.join([sys.executable, script, "pick", pane, client, item["token"]])
+            menu.extend([label, key, f"run-shell -b {shlex.quote(command)}"])
+        TM.run(*menu)
+        return
+    if not target:
+        raise AgentDockError("conversation is no longer live")
+    TM.run("switch-client", "-c", target_client, "-t", str(target["pane"]))
+
+
+def install() -> None:
+    menu_key = TM.option("g", "", "@agentdock_menu_key") or "M"
+    if not re.fullmatch(r"[^\s]", menu_key):
+        raise AgentDockError("@agentdock_menu_key must be one key")
+    script = shlex.quote(str(SCRIPT))
+    commands = {
+        "f": f"{sys.executable} {script} fork right '#{{pane_id}}' '#{{client_pid}}'",
+        "F": f"{sys.executable} {script} fork down '#{{pane_id}}' '#{{client_pid}}'",
+        "J": f"{sys.executable} {script} jump '#{{pane_id}}' '#{{client_pid}}'",
+        menu_key: f"{sys.executable} {script} menu '#{{pane_id}}' '#{{client_pid}}'",
+    }
+    for key, command in commands.items():
+        TM.run("bind-key", "-T", "prefix", key, "run-shell", "-b", command)
+
+
+def main(argv: list[str]) -> int:
+    action = argv[0] if argv else ""
+    if action == "install":
+        install()
+    elif action == "fork" and len(argv) == 3:
+        print(fork(argv[1], argv[2]))
+    elif action in {"jump", "menu"} and len(argv) == 3:
+        navigate(action, argv[1], argv[2])
+    elif action == "pick" and len(argv) == 4:
+        navigate(action, argv[1], argv[2], argv[3])
+    elif action == "notify-codex" and len(argv) == 2:
+        return 0 if notify_codex(argv[1]) else 0
+    elif action in {"pi-start", "pi-settled"} and len(argv) == 6:
+        notify_pi(argv[1], argv[2], argv[3], argv[4], argv[5], action == "pi-settled")
+    elif action == "pi-stop" and len(argv) == 4:
+        stop_pi(argv[1], argv[2], argv[3])
+    else:
+        raise AgentDockError("invalid AgentDock command")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (AgentDockError, OSError, ValueError, subprocess.SubprocessError) as error:
+        if os.environ.get("TMUX"):
+            TM.run("display-message", "AgentDock: request declined", check=False)
+        print(f"AgentDock: {error}", file=sys.stderr)
+        raise SystemExit(1)
