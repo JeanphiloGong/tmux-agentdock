@@ -81,10 +81,21 @@ def main():
             wait_for(log)
             assert "--fork " + str(session_file) in log.read_text(encoding="utf-8")
             run("tmux", "-S", str(socket), "kill-pane", "-t", child, env=env)
+            child = module.fork("down", pane)
+            assert child.startswith("%")
+            for _ in range(100):
+                if log.read_text(encoding="utf-8").count("--fork") >= 2:
+                    break
+                time.sleep(0.03)
+            assert log.read_text(encoding="utf-8").count("--fork") >= 2
+            run("tmux", "-S", str(socket), "kill-pane", "-t", child, env=env)
 
             assert module.notify_pi(pane, str(session_file), "pi-test", "gen-1", str(process), True)
             entries = module.live_entries()
             assert len(entries) == 1 and entries[0]["agent"] == "pi"
+            module.clear_row(pane)
+            assert module.live_entries() == []
+            module.set_row(pane, row)
 
             thread = "11111111-1111-1111-1111-111111111111"
             rollout = codex_home / "rollout.jsonl"
