@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -17,12 +18,22 @@ def run(*args, env=None, check=True):
                           env=env, check=check, timeout=10)
 
 
-def wait_for(path):
-    for _ in range(100):
-        if path.exists() and path.stat().st_size:
-            return
-        time.sleep(0.03)
-    raise AssertionError(f"timed out waiting for {path}")
+def check_fork_keys(tm, pane, log, expected, env):
+    for key, direction in (("f", "right"), ("F", "down")):
+        binding = tm.run("list-keys", "-T", "prefix", key)
+        command = shlex.split(binding)[-1]
+        argv = shlex.split(command.replace("#{pane_id}", pane).replace("#{client_pid}", "1234"))
+        assert argv[2:4] == ["fork", direction]
+        log.unlink(missing_ok=True)
+        child = run(*argv, env=env).stdout.strip()
+        assert child.startswith("%")
+        for _ in range(100):
+            if log.exists() and log.read_text(encoding="utf-8").strip() == expected:
+                break
+            time.sleep(0.03)
+        else:
+            raise AssertionError(f"{key} did not launch {expected}")
+        tm.run("kill-pane", "-t", child)
 
 
 def main():
@@ -76,19 +87,11 @@ def main():
             module.TM.set_option("g", "", "@agentdock_history_file", str(root / "history.json"))
             module.TM.set_option("g", "", "@agentdock_notify_mode", "off")
 
-            child = module.fork("right", pane)
-            assert child.startswith("%")
-            wait_for(log)
-            assert "--fork " + str(session_file) in log.read_text(encoding="utf-8")
-            run("tmux", "-S", str(socket), "kill-pane", "-t", child, env=env)
-            child = module.fork("down", pane)
-            assert child.startswith("%")
-            for _ in range(100):
-                if log.read_text(encoding="utf-8").count("--fork") >= 2:
-                    break
-                time.sleep(0.03)
-            assert log.read_text(encoding="utf-8").count("--fork") >= 2
-            run("tmux", "-S", str(socket), "kill-pane", "-t", child, env=env)
+            module.TM.set_option("g", "", "@agentdock_menu_key", "M")
+            run(str(ROOT / "agentdock.tmux"), env=env)
+            keys = module.TM.run("list-keys", "-T", "prefix")
+            assert keys.count("agentdock") >= 4
+            check_fork_keys(module.TM, pane, log, f"{fake_bin}/pi|--fork {session_file}", env)
 
             assert module.notify_pi(pane, str(session_file), "pi-test", "gen-1", str(process), True)
             entries = module.live_entries()
@@ -110,20 +113,8 @@ def main():
             payload = json.dumps({"type": "agent-turn-complete", "thread-id": thread})
             run("python3", str(AGENT), "notify-codex", payload, env=notify_env)
             assert module.TM.option("p", codex_pane, "@agentdock_ref") == thread
-            codex_child = module.fork("right", codex_pane)
-            assert codex_child.startswith("%")
-            for _ in range(100):
-                if "|fork " + thread in log.read_text(encoding="utf-8"):
-                    break
-                time.sleep(0.03)
-            assert "|fork " + thread in log.read_text(encoding="utf-8")
-            run("tmux", "-S", str(socket), "kill-pane", "-t", codex_child, env=env)
+            check_fork_keys(module.TM, codex_pane, log, f"{fake_bin}/codex|fork {thread}", env)
             run("tmux", "-S", str(socket), "kill-pane", "-t", codex_pane, env=env)
-
-            module.TM.set_option("g", "", "@agentdock_menu_key", "M")
-            run(str(ROOT / "agentdock.tmux"), env=env)
-            keys = run("tmux", "-S", str(socket), "list-keys", "-T", "prefix", env=env).stdout
-            assert keys.count("agentdock") >= 4
             print("tmux-agentdock smoke: OK")
         finally:
             run("tmux", "-S", str(socket), "kill-server", env=env, check=False)
