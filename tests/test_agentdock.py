@@ -22,11 +22,13 @@ def check_fork_keys(tm, pane, log, expected, env):
     for key, direction in (("f", "right"), ("F", "down")):
         binding = tm.run("list-keys", "-T", "prefix", key)
         command = shlex.split(binding)[-1]
-        argv = shlex.split(command.replace("#{pane_id}", pane).replace("#{client_pid}", "1234"))
-        assert argv[2:4] == ["fork", direction]
+        command = command.replace("#{pane_id}", pane).replace("#{client_pid}", "1234")
+        assert shlex.split(command)[2:4] == ["fork", direction]
         log.unlink(missing_ok=True)
-        child = run(*argv, env=env).stdout.strip()
-        assert child.startswith("%")
+        result = run("/bin/sh", "-c", command, env=env)
+        assert result.stdout == "", f"{key} produced run-shell output: {result.stdout!r}"
+        child = tm.option("g", "", "@agentdock_last_fork_pane")
+        assert child.startswith("%") and child != pane
         for _ in range(100):
             if log.exists() and log.read_text(encoding="utf-8").strip() == expected:
                 break

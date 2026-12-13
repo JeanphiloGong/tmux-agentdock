@@ -507,8 +507,8 @@ def install() -> None:
         raise AgentDockError("@agentdock_menu_key must be one key")
     script = shlex.quote(str(SCRIPT))
     commands = {
-        "f": f"{sys.executable} {script} fork right '#{{pane_id}}'",
-        "F": f"{sys.executable} {script} fork down '#{{pane_id}}'",
+        "f": f"{sys.executable} {script} fork right '#{{pane_id}}' >/dev/null",
+        "F": f"{sys.executable} {script} fork down '#{{pane_id}}' >/dev/null",
         "J": f"{sys.executable} {script} jump '#{{pane_id}}' '#{{client_pid}}'",
         menu_key: f"{sys.executable} {script} menu '#{{pane_id}}' '#{{client_pid}}'",
     }
