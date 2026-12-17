@@ -91,6 +91,40 @@ python3 tests/test_agentdock.py
 
 The test uses a private tmux socket, temporary `HOME`, a temporary Codex database, and fake `codex` / `pi` executables. It does not make model requests or touch real agent state.
 
-## Scope
+## Optional Pi recovery with tmux-resurrect
 
-The first release intentionally excludes tmux-resurrect recovery. Recovery needs a separate contract for Pi session files and must not silently alter another user's `@resurrect-processes` policy. The implementation can be added after the core routing behavior is stable.
+Install tmux-resurrect and put `agentdock` and `pi` on the PATH of restored
+shells. Add the following before the TPM loader if you have no other restore
+rules. When combining integrations, append the quoted rule to your existing
+process list and run `agentdock pi-save "$layout"` last in your existing
+post-save-layout hook. The hook receives the pending layout as its argument.
+
+```tmux
+set -g @resurrect-processes '"agentdock-pi->agentdock pi-resume"'
+set -g @resurrect-hook-post-save-layout 'agentdock pi-save'
+```
+
+Reload tmux, run `/reload` in older Pi panes, and save with `prefix + Ctrl-s`.
+Automatic saves through tmux-continuum use the same hook. Only new saves can
+carry Pi identities. For an older snapshot, use `pi --resume` to select the
+conversation manually.
+
+The hook checks the foreground process, session header and working directory.
+It replaces raw Pi commands with a fixed marker and appends one `agentdock-pi`
+metadata row per eligible session to the same layout, written with mode `0600`.
+Keep the layout directory private and use separate directories for unrelated
+servers. The layout includes local paths and IDs. AgentDock adds no message
+text. tmux-resurrect can separately archive pane contents.
+
+On restore, tmux-resurrect runs the fixed strategy for new panes. `pi-resume`
+checks the session name, window and pane indices, working directory and file
+ID against `last` before running `pi --session FILE`. It skips missing files,
+unregistered or in-memory sessions, and already running registered IDs on the
+same server. User-owned session files must not be group- or world-writable.
+Pi re-registers through the extension. Recovery opens the saved conversation
+and does not restart interrupted jobs. The latest 12 completions used by the
+menu do not limit recovery.
+
+Test with `python3 tests/test_pi_resurrect.py`. It uses private servers and
+synthetic sessions. Set `TMUX_RESURRECT_DIR` if the plugin is outside
+`~/.tmux/plugins/tmux-resurrect`.

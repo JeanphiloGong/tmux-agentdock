@@ -11,7 +11,9 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -501,6 +503,134 @@ def navigate(action: str, pane: str, client: str, token: str = "") -> None:
     TM.run("switch-client", "-c", target_client, "-t", str(target["pane"]))
 
 
+PI_MARKER = ":agentdock-pi"
+PI_RECORD = "agentdock-pi\t"
+SLOT_FORMAT = "#{session_name}\t#{window_index}\t#{pane_index}"
+
+
+def pi_layout_rows(lines: list[str]):
+    for index, line in enumerate(lines):
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) == 11 and fields[0] == "pane" and fields[9] == "pi":
+            yield index, fields, (fields[1], fields[2], fields[5])
+
+
+def layout_cwd_matches(saved: str, cwd: str) -> bool:
+    # tmux-resurrect escapes the first space in the pane directory.
+    return saved in (":" + cwd, ":" + cwd.replace(" ", "\\ ", 1))
+
+
+def pi_file_matches(ref: str, sid: str, cwd: str) -> bool:
+    if not all(isinstance(s, str) and s for s in (ref, sid, cwd)):
+        return False
+    try:
+        file = Path(ref)
+        if not file.is_absolute() or not file.is_file() or not Path(cwd).is_dir():
+            return False
+        info = file.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return False
+        header = session_header(ref)
+        return header["id"] == sid and header.get("cwd") == cwd
+    except (AgentDockError, OSError, ValueError):
+        return False
+
+
+def save_pi_layout(path: Path) -> None:
+    # tmux-resurrect passes the new layout here before comparing it to last.
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise AgentDockError("invalid layout file")
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines(keepends=True)
+             if not line.startswith(PI_RECORD)]
+    if not any(line.startswith("pane\t") for line in lines) or not any(
+        line.startswith("window\t") for line in lines
+    ):
+        raise AgentDockError("expected a tmux-resurrect layout")
+    panes = {}
+    for line in TM.run("list-panes", "-a", "-F", SLOT_FORMAT + "\t#{pane_id}").splitlines():
+        fields = line.split("\t")
+        if len(fields) == 4:
+            panes[tuple(fields[:3])] = fields[3]
+    records = []
+    seen = set()
+    for index, fields, slot in pi_layout_rows(lines):
+        # Never replay a raw Pi command, even when the session cannot be saved.
+        fields[10] = ":"
+        lines[index] = "\t".join(fields) + "\n"
+        pane = panes.get(slot)
+        if not pane:
+            continue
+        try:
+            row = option_row(pane)
+            if not row or row.get("agent") != "pi" or not row.get("generation"):
+                continue
+            if pane_job(pane) != (row.get("pid"), row.get("job")):
+                continue
+            ref, sid, cwd = row.get("ref"), row.get("session_id"), current_path(pane)
+            if not layout_cwd_matches(fields[7], cwd):
+                continue
+            if not pi_file_matches(ref, sid, cwd) or sid in seen or option_row(pane) != row:
+                continue
+        except (AgentDockError, OSError, ValueError, subprocess.SubprocessError):
+            continue
+        seen.add(sid)
+        fields[10] = PI_MARKER
+        lines[index] = "\t".join(fields) + "\n"
+        record = {"version": 1, "slot": slot, "cwd": cwd, "ref": ref, "sid": sid}
+        records.append(PI_RECORD + json.dumps(record, separators=(",", ":")) + "\n")
+    fd, name = tempfile.mkstemp(prefix=".agentdock-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+            handle.writelines(records)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def last_layout() -> Path:
+    configured = TM.option("g", "", "@resurrect-dir")
+    if configured:
+        root = Path(configured.replace("$HOME", str(Path.home())).replace("$HOSTNAME", socket.gethostname())).expanduser()
+    else:
+        root = Path.home() / ".tmux/resurrect"
+        if not root.is_dir():
+            root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "tmux/resurrect"
+    return root / "last"
+
+
+def resume_pi() -> None:
+    # Invoked by resurrect's fixed inline strategy in a newly created shell.
+    pane = pane_id(os.environ.get("TMUX_PANE", ""))
+    if not TM.socket or foreground_pid(pane) != os.getpgrp() or option_row(pane):
+        raise AgentDockError("not an available restore pane")
+    slot = TM.run("display-message", "-p", "-t", pane, SLOT_FORMAT).split("\t")
+    cwd = os.getcwd()
+    with last_layout().open(encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise AgentDockError("untrusted Pi layout")
+        lines = handle.readlines()
+    matches = [f for _, f, key in pi_layout_rows(lines) if list(key) == slot]
+    if len(matches) != 1 or matches[0][10] != PI_MARKER or not layout_cwd_matches(matches[0][7], cwd):
+        raise AgentDockError("Pi layout does not match the current pane")
+    records = [json.loads(line[len(PI_RECORD):]) for line in lines if line.startswith(PI_RECORD)]
+    matches = [r for r in records if isinstance(r, dict) and r.get("slot") == slot]
+    if len(matches) != 1 or matches[0].get("version") != 1 or matches[0].get("cwd") != cwd:
+        raise AgentDockError("missing or ambiguous Pi restore record")
+    ref, sid = matches[0].get("ref"), matches[0].get("sid")
+    if not pi_file_matches(ref, sid, cwd):
+        raise AgentDockError("saved Pi session is unavailable or has changed")
+    if sum(isinstance(r, dict) and r.get("sid") == sid for r in records) != 1:
+        raise AgentDockError("duplicate Pi restore record")
+    for other in TM.run("list-panes", "-a", "-f", "#{==:#{@agentdock_provider},pi}", "-F", "#{pane_id}").splitlines():
+        row = option_row(other)
+        if row and row.get("session_id") == sid and row_is_live(other, row):
+            raise AgentDockError("Pi session already running")
+    os.execvp("pi", ["pi", "--session", ref])
+
+
 def install() -> None:
     menu_key = TM.option("g", "", "@agentdock_menu_key") or "M"
     if not re.fullmatch(r"[^\s]", menu_key):
@@ -520,6 +650,10 @@ def main(argv: list[str]) -> int:
     action = argv[0] if argv else ""
     if action == "install":
         install()
+    elif action == "pi-save" and len(argv) == 2:
+        save_pi_layout(Path(argv[1]))
+    elif action == "pi-resume" and len(argv) == 1:
+        resume_pi()
     elif action == "fork" and len(argv) == 3:
         print(fork(argv[1], argv[2]))
     elif action in {"jump", "menu"} and len(argv) == 3:
