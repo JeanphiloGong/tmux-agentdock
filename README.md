@@ -7,10 +7,9 @@ It provides:
 - `prefix + f`: fork the current Codex or Pi session to the right.
 - `prefix + F`: fork the current Codex or Pi session below.
 - `prefix + J`: jump to the most recent live completion.
+- `prefix + S` opens the native tmux tree with Codex and Pi status and terminal previews.
 - `prefix + M` by default: browse recent Codex and Pi completions.
 - Codex `notify` integration and Pi `session_start` / `agent_settled` integration.
-
-The plugin does not provide task orchestration, CPU/RAM/Git status workers, Language Coach, or a dashboard.
 
 ## Requirements
 
@@ -45,6 +44,34 @@ For local development, replace the TPM declaration with:
 ```tmux
 run-shell '/absolute/path/to/tmux-agentdock/agentdock.tmux'
 ```
+
+## Agent status and previews
+
+Press `prefix + S` (uppercase) to open a filtered tmux `choose-tree -Zs`.
+The list starts with one row per session running Codex or Pi. Expand a
+session to see only windows with agents, then expand a window to see its
+agent panes. The standard `prefix + s` and `prefix + w` trees stay unchanged.
+
+| Selection | Status in the tree | Native preview |
+| --- | --- | --- |
+| Session | Total agents, plus nonzero waiting and working counts | Active pane of each window |
+| Window | Name and agent labels by pane index | Panes side by side |
+| Pane | Agent and working directory | Selected terminal |
+
+The native session and window previews include neighboring terminals even
+when their rows are filtered out. Select a pane to preview just that agent.
+
+Move with Up/Down or `j`/`k`. Use Right/Left or `l`/`h` to expand or
+collapse. Press `v` to toggle previews, `<` or `>` to scroll through them,
+and `q` or Esc to close. Enter jumps to the selected agent. On a session
+or window, Enter prefers the focused agent, then the first agent in that
+window or session. With no running agents, AgentDock shows a message.
+
+AgentDock checks foreground `codex` and `pi` panes about every two seconds
+while the tree is open. It estimates `WAITING`, `WORKING`, `IDLE` or
+`UNKNOWN` from the title and terminal prompts. A timestamp appears when
+the process has a matching completion in the 12-entry history. AgentDock
+stores temporary labels in tmux and saves no terminal text.
 
 ## Codex setup
 
@@ -93,9 +120,12 @@ The message stays until replaced. Reply text stays out of AgentDock history.
 python3 -m py_compile bin/agentdock
 bash -n agentdock.tmux bin/agentdock-codex-notify
 python3 tests/test_agentdock.py
+python3 tests/test_status.py
 ```
 
-The test uses a private tmux socket, temporary `HOME`, a temporary Codex database, and fake `codex` / `pi` executables. It does not make model requests or touch real agent state.
+The tests use private tmux sockets, temporary home directories and fake
+`codex` / `pi` executables. They make no model requests and leave real agent
+state untouched.
 
 ## Optional Pi recovery with tmux-resurrect
 

@@ -645,6 +645,118 @@ def resume_pi() -> None:
     os.execvp("pi", ["pi", "--session", ref])
 
 
+def agent_status(agent: str, title: str, screen: str) -> str:
+    # Only the live footer matters. Earlier turns can contain old prompts.
+    screen = "\n".join(screen.rstrip().splitlines()[-12:])
+    footer = " ".join(screen.lower().split())
+    if "Action Required" in title or any(text in footer for text in (
+        "allow command?", "enter to submit answer", "enter to submit all",
+        "enter to confirm or esc to cancel", "trust this folder?", "yes, proceed (y)",
+        "do you trust the contents of this directory?", "enter to select, esc to cancel",
+    )):
+        return "WAITING"
+    if re.search(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", title) or "esc to interrupt" in footer:
+        return "WORKING"
+    if agent == "pi":
+        if re.search(r"(?i)working(?:\.\.\.|…)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working", screen):
+            return "WORKING"
+        if "────" in screen:
+            return "IDLE"
+    elif re.search(r"(?m)^\s*›", screen):
+        return "IDLE"
+    return "UNKNOWN"
+
+
+def status_rows() -> dict[str, str]:
+    completed = {}
+    for item in load_history(history_path()):
+        job = item.get("job", "")
+        try:
+            if job == proc_start(int(job.partition(":")[0])):
+                completed[item["pane"], item["ref"], job] = time.strftime("%H:%M:%S", time.localtime(item["timestamp"]))
+        except (AgentDockError, ValueError):
+            continue
+    colors = {"WAITING": "yellow", "WORKING": "cyan", "IDLE": "green", "UNKNOWN": "default"}
+    fmt = "#{pane_id}\t#{pane_current_command}\t#{@agentdock_ref}\t#{@agentdock_job}\t#{pane_title}"
+    rows = {}
+    for line in TM.run("list-panes", "-a", "-F", fmt, "-f", "#{==:#{pane_dead},0}").splitlines():
+        fields = line.split("\t", 4)
+        if len(fields) != 5 or fields[1] not in PROVIDERS:
+            continue
+        pane, agent, ref, job, title = fields
+        screen = TM.run("capture-pane", "-p", "-J", "-t", pane, check=False)
+        state = agent_status(agent, title, screen)
+        stamp = completed.get((pane, ref, job))
+        rows[pane] = f"{agent.capitalize()} #[fg={colors[state]}]{state}#[default]" + (f"  {stamp}" if stamp else "")
+    return rows
+
+
+def status_jump(client_pid: str, session: str, window: str, selected: str) -> None:
+    # A session or window can have a shell focused even in a filtered tree.
+    client = client_name(client_pid)
+    panes = TM.run("list-panes", "-s", "-t", session, "-f", "#{==:#{pane_dead},0}",
+                   "-F", "#{window_id} #{pane_id} #{pane_current_command}")
+    targets = {}
+    for line in panes.splitlines():
+        win, pane, command = line.split(" ", 2)
+        if command in PROVIDERS:
+            targets[pane] = win
+    if not targets:
+        raise AgentDockError("no running agent in that session")
+    target = min(targets, key=lambda pane: (pane != selected, targets[pane] != window))
+    TM.run("switch-client", "-Z", "-c", client, "-t", target)
+
+
+def status_tree(origin: str, client_pid: str) -> None:
+    client = client_name(client_pid)
+    if pane_field(origin, "pane_mode") == "tree-mode":
+        return
+    # Each open tree owns its labels so closing one cannot clear another's.
+    option = f"@agentdock_tree_{os.getpid()}"
+    summary = "Agents #{n:#{W:#{P:#{?@label,x,}}}}"
+    for state in ("WAITING", "WORKING"):
+        matches = "#{W:#{P:#{?#{m:*" + state + "*,#{@label}},x,}}}"
+        summary += "#{?" + matches + ",  " + state.title() + " #{n:" + matches + "},}"
+    fmt = (
+        "#{?session_format," + summary + ","
+        "#{?window_format,#{window_name}#{P:#{?@label,   .#{pane_index} #{@label},}},"
+        "#{@label}  [#{b:pane_current_path}]}}"
+    ).replace("@label", option)
+    previous = {}
+    try:
+        while True:
+            rows = status_rows()
+            # tmux ignores a filter with no matches and would display the full tree.
+            if not rows:
+                if previous:
+                    TM.run("if-shell", "-F", "-t", origin, "#{==:#{pane_mode},tree-mode}", f"copy-mode -q -t {origin}")
+                TM.run("display-message", "-c", client, "AgentDock: No running Codex or Pi panes")
+                return
+            changes = []
+            for pane, label in rows.items():
+                if previous.get(pane) != label:
+                    changes.extend(["set-option", "-pq", "-t", pane, option, label, ";"])
+            for pane in previous.keys() - rows.keys():
+                changes.extend(["set-option", "-pqu", "-t", pane, option, ";"])
+            if not previous:
+                jump = shlex.join([sys.executable, str(SCRIPT), "status-jump", client_pid])
+                jump += " #{q:session_id} #{window_id} #{pane_id}"
+                changes.extend(["choose-tree", "-Zs", "-t", origin, "-f", "#{" + option + "}", "-F", fmt,
+                                f'run-shell -b -t "%1%" {shlex.quote(jump)}'])
+            else:
+                changes.extend(["refresh-client", "-S", "-t", client])
+            previous = rows
+            TM.run(*changes)
+            time.sleep(2)
+            if f"{client_pid} {origin} tree-mode" not in TM.run(
+                "list-clients", "-F", "#{client_pid} #{pane_id} #{pane_mode}"
+            ).splitlines():
+                return
+    finally:
+        for pane in previous:
+            TM.unset_option("p", pane, option)
+
+
 def install() -> None:
     menu_key = TM.option("g", "", "@agentdock_menu_key") or "M"
     if not re.fullmatch(r"[^\s]", menu_key):
@@ -654,6 +766,7 @@ def install() -> None:
         "f": f"{sys.executable} {script} fork right '#{{pane_id}}' >/dev/null",
         "F": f"{sys.executable} {script} fork down '#{{pane_id}}' >/dev/null",
         "J": f"{sys.executable} {script} jump '#{{pane_id}}' '#{{client_pid}}'",
+        "S": f"{sys.executable} {script} status '#{{pane_id}}' '#{{client_pid}}'",
         menu_key: f"{sys.executable} {script} menu '#{{pane_id}}' '#{{client_pid}}'",
     }
     for key, command in commands.items():
@@ -664,6 +777,10 @@ def main(argv: list[str]) -> int:
     action = argv[0] if argv else ""
     if action == "install":
         install()
+    elif action == "status" and len(argv) == 3:
+        status_tree(pane_id(argv[1]), argv[2])
+    elif action == "status-jump" and len(argv) == 5:
+        status_jump(*argv[1:])
     elif action == "pi-save" and len(argv) == 2:
         save_pi_layout(Path(argv[1]))
     elif action == "pi-resume" and len(argv) == 1:
