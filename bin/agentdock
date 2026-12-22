@@ -297,7 +297,7 @@ def identity(row: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
 
 
-def record_activity(pane: str, row: dict[str, Any]) -> None:
+def record_activity(pane: str, row: dict[str, Any], reply: str) -> None:
     path = history_path()
     item = {
         "key": identity(row),
@@ -328,7 +328,18 @@ def record_activity(pane: str, row: dict[str, Any]) -> None:
     TM.set_option("g", "", "@agentdock_last_agent", str(row["agent"]))
     TM.set_option("g", "", "@agentdock_last_ref", str(row["ref"]))
     mode = TM.option("g", "", "@agentdock_notify_mode") or "message"
-    if mode != "off":
+    if mode == "status":
+        location = TM.run("display-message", "-p", "-t", pane,
+                          "#{session_name}:#{window_index}.#{pane_index} [#{b:pane_current_path}]")
+        stamp = time.strftime("%H:%M:%S", time.localtime(item["timestamp"]))
+        message = f"[{stamp}] {row['agent'].capitalize()}: {location}"
+        first = next(iter(reply.strip().splitlines()), "")
+        summary = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", first).split())[:80]
+        if summary:
+            message += f" | {summary}"
+        TM.set_option("g", "", "@shared_status_msg", message.replace("#", "##"))
+        TM.run("refresh-client", "-S", check=False)
+    elif mode != "off":
         message = f"AgentDock: {row['agent']} settled in {pane}"
         TM.set_option("g", "", "@shared_status_msg", message)
         if mode == "message":
@@ -336,7 +347,7 @@ def record_activity(pane: str, row: dict[str, Any]) -> None:
     TM.set_option("p", pane, "@agentdock_activity", "ready")
 
 
-def notify_pi(pane: str, ref: str, session_id: str, generation: str, pid: str, settled: bool) -> bool:
+def notify_pi(pane: str, ref: str, session_id: str, generation: str, pid: str, summary: str | None = None) -> bool:
     pane_id(pane)
     header = session_header(ref)
     if session_id and header.get("id") != session_id:
@@ -352,11 +363,11 @@ def notify_pi(pane: str, ref: str, session_id: str, generation: str, pid: str, s
         "pid": process,
     }
     current = option_row(pane)
-    if settled:
+    if summary is not None:
         if current and current.get("generation") != generation:
             return False
         set_row(pane, row)
-        record_activity(pane, row)
+        record_activity(pane, row, summary)
     else:
         set_row(pane, row)
     return True
@@ -428,7 +439,10 @@ def notify_codex(payload: str) -> bool:
         pid, job = pane_job(pane)
         row = {"agent": "codex", "ref": ref, "job": job, "pid": pid}
         set_row(pane, row)
-        record_activity(pane, row)
+        reply = event.get("last-assistant-message")
+        if isinstance(reply, dict):
+            reply = reply.get("content")
+        record_activity(pane, row, reply if isinstance(reply, str) else "")
         return True
     except (AgentDockError, ValueError, OSError, subprocess.SubprocessError):
         return False
@@ -662,8 +676,8 @@ def main(argv: list[str]) -> int:
         navigate(action, argv[1], argv[2], argv[3])
     elif action == "notify-codex" and len(argv) == 2:
         return 0 if notify_codex(argv[1]) else 0
-    elif action in {"pi-start", "pi-settled"} and len(argv) == 6:
-        notify_pi(argv[1], argv[2], argv[3], argv[4], argv[5], action == "pi-settled")
+    elif (action == "pi-start" and len(argv) == 6) or (action == "pi-settled" and len(argv) == 7):
+        notify_pi(*argv[1:])
     elif action == "pi-stop" and len(argv) == 4:
         stop_pi(argv[1], argv[2], argv[3])
     else:

@@ -74,12 +74,18 @@ Restart Pi or run `/reload`. The extension records the current session file and 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `@agentdock_menu_key` | `M` | Prefix key for the recent-agent menu. |
-| `@agentdock_notify_mode` | `message` | `message` shows a tmux message, `off` updates history without a toast. |
+| `@agentdock_notify_mode` | `message` | `status` updates `@shared_status_msg` silently, `message` also shows a temporary notification, and `off` leaves the status line unchanged. |
 | `@agentdock_history_file` | `~/.tmux-agentdock-history.json` | Private JSON metadata history, capped at 12 entries. |
 | `@agentdock_last_pane` | unset | Most recent live completion pane. |
 | `@agentdock_state` | pane-local | Current provider, reference, process stamp, and Pi generation. |
 
 History is written atomically with mode `0600` and a lock file. Delete the history file only while no AgentDock hook is running. The pane option is a routing cache, not a security boundary.
+
+In `status` mode, include `#{@shared_status_msg}` in your tmux status line.
+Each message starts with the local completion time (`[HH:MM:SS]`) from the
+history entry. All clients on the server can see the agent, session, window,
+pane, working directory name and up to 80 characters from the first line of the reply.
+The message stays until replaced. Reply text stays out of AgentDock history.
 
 ## Development
 

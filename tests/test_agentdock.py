@@ -95,7 +95,8 @@ def main():
             assert keys.count("agentdock") >= 4
             check_fork_keys(module.TM, pane, log, f"{fake_bin}/pi|--fork {session_file}", env)
 
-            assert module.notify_pi(pane, str(session_file), "pi-test", "gen-1", str(process), True)
+            assert module.notify_pi(pane, str(session_file), "pi-test", "gen-1", str(process), "")
+            assert not module.TM.option("g", "", "@shared_status_msg")
             entries = module.live_entries()
             assert len(entries) == 1 and entries[0]["agent"] == "pi"
             module.clear_row(pane)
@@ -112,9 +113,36 @@ def main():
             codex_pane = run("tmux", "-S", str(socket), "split-window", "-P", "-F", "#{pane_id}", "-t", pane, "sleep 300", env=env).stdout.strip()
             notify_env = env.copy()
             notify_env["TMUX_PANE"] = codex_pane
-            payload = json.dumps({"type": "agent-turn-complete", "thread-id": thread})
+            module.TM.set_option("g", "", "@agentdock_notify_mode", "status")
+            module.TM.set_option("g", "", "@shared_status_msg", "Language: previous")
+
+            def check_status(expected):
+                latest = json.loads((root / "history.json").read_text())[0]
+                stamp = time.strftime("%H:%M:%S", time.localtime(latest["timestamp"]))
+                assert module.TM.option("g", "", "@shared_status_msg") == f"[{stamp}] {expected}"
+
+            payload = json.dumps({"type": "agent-turn-complete", "thread-id": thread,
+                                  "last-assistant-message": "  Fixed\t#42\nPrivate details"})
             run("python3", str(AGENT), "notify-codex", payload, env=notify_env)
             assert module.TM.option("p", codex_pane, "@agentdock_ref") == thread
+            project = module.pane_field(codex_pane, "b:pane_current_path")
+            check_status(f"Codex: test:0.1 [{project}] | Fixed ##42")
+            event = json.loads(payload)
+            event["last-assistant-message"] = {"content": "A\x00B\rPrivate details"}
+            run("python3", str(AGENT), "notify-codex", json.dumps(event), env=notify_env)
+            check_status(f"Codex: test:0.1 [{project}] | A B")
+            event["last-assistant-message"] = "x" * 90
+            run("python3", str(AGENT), "notify-codex", json.dumps(event), env=notify_env)
+            check_status(f"Codex: test:0.1 [{project}] | " + "x" * 80)
+            del event["last-assistant-message"]
+            run("python3", str(AGENT), "notify-codex", json.dumps(event), env=notify_env)
+            check_status(f"Codex: test:0.1 [{project}]")
+            run(str(AGENT), "pi-settled", pane, str(session_file), "pi-test", "gen-1", str(process),
+                "Pi finished", env=env)
+            project = module.pane_field(pane, "b:pane_current_path")
+            check_status(f"Pi: test:0.0 [{project}] | Pi finished")
+            assert "Pi finished" not in (root / "history.json").read_text()
+            assert "Fixed" not in (root / "history.json").read_text()
             check_fork_keys(module.TM, codex_pane, log, f"{fake_bin}/codex|fork {thread}", env)
             run("tmux", "-S", str(socket), "kill-pane", "-t", codex_pane, env=env)
             print("tmux-agentdock smoke: OK")
